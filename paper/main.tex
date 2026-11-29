@@ -1,0 +1,524 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+
+% ---------------------------------------------------------------------------
+% Packages
+% ---------------------------------------------------------------------------
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage[caption=false,font=footnotesize]{subfig}
+\usepackage{url}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,shapes.geometric,shapes.misc,fit,calc,backgrounds}
+
+\graphicspath{{figures/}}
+
+% Red markers for details only the team can supply. Search for \TODO before submitting.
+\newcommand{\TODO}[1]{\textcolor{red}{[TODO: #1]}}
+
+% TikZ styles shared by all diagrams
+\tikzset{
+  blk/.style={draw, rounded corners=2pt, align=center, font=\scriptsize, fill=white, inner sep=2.5pt, minimum height=5mm},
+  grp/.style={draw, dashed, rounded corners=3pt, inner sep=4pt},
+  grplabel/.style={font=\scriptsize\bfseries, anchor=south west, inner sep=1pt},
+  arr/.style={-{Stealth[length=1.6mm]}, semithick},
+  dec/.style={draw, diamond, aspect=2.2, align=center, font=\scriptsize, inner sep=0.5pt, fill=white},
+  term/.style={draw, rounded rectangle, align=center, font=\scriptsize, fill=gray!12, inner sep=2.5pt},
+  lbl/.style={font=\tiny, fill=white, inner sep=1pt},
+  state/.style={draw, circle, align=center, font=\scriptsize, minimum size=13mm, inner sep=1pt, fill=white},
+}
+
+\begin{document}
+
+\title{A Wearable 360\textdegree{} Vibrotactile Headband for Directional Threat Cueing in a First-Person Virtual Environment}
+
+\author{
+\IEEEauthorblockN{\TODO{Author 1}}
+\IEEEauthorblockA{\textit{\TODO{Department}} \\
+\textit{\TODO{College / University}}\\
+\TODO{City, Country} \\
+\TODO{email}}
+\and
+\IEEEauthorblockN{\TODO{Author 2}}
+\IEEEauthorblockA{\textit{\TODO{Department}} \\
+\textit{\TODO{College / University}}\\
+\TODO{City, Country} \\
+\TODO{email}}
+\and
+\IEEEauthorblockN{\TODO{Guide / Professor}}
+\IEEEauthorblockA{\textit{\TODO{Department}} \\
+\textit{\TODO{College / University}}\\
+\TODO{City, Country} \\
+\TODO{email}}
+}
+
+\maketitle
+
+% ===========================================================================
+\begin{abstract}
+Players of first-person games learn where an off-screen threat is mostly through spatial audio, which is unavailable to hearing-impaired players and unreliable in noisy rooms. We describe the design and implementation of a six-motor vibrotactile headband, driven by an ESP32 microcontroller, that tells the wearer the horizontal direction and urgency of threats in a 3D game. A Godot game computes the camera-relative bearing of every live target and streams it at 20\,Hz over UDP to a separate Python bridge. The bridge validates each message, selects a single threat with a hysteresis rule, converts the bearing into motor levels using either nearest-motor or adjacent-motor interpolation, and sends calibrated PWM frames to the firmware over USB serial. Safety is enforced at three levels: explicit re-arming, a 250\,ms input watchdog in the bridge, and frame expiry with a 500\,ms communication timeout in the firmware. In software evaluation on a mid-range laptop, all 172 automated unit and gameplay checks pass, the bridge spends a median of 41\,\textmu s per snapshot, a game update reaches the motor command stage within one 50\,ms bridge tick in every measured case, and output is cleared 278--313\,ms after the game goes silent. The hysteresis rule cut target switching from 10 to 2 events in a synthetic crossing scenario. Perceptual trials with the assembled headband are the next step, and we describe the protocol built into the game for them.
+\end{abstract}
+
+\begin{IEEEkeywords}
+vibrotactile display, haptic feedback, wearable computing, spatial awareness, ESP32, game accessibility, human--computer interaction
+\end{IEEEkeywords}
+
+% ===========================================================================
+\section{Introduction}
+
+In a first-person shooter the screen shows roughly a 70--90\textdegree{} slice of the world. Everything else, including an enemy approaching from behind, has to be inferred, usually from stereo or surround sound. Players with hearing loss lose most of this channel, and even hearing players lose it in loud rooms or on laptop speakers. Visual substitutes such as on-screen arrows work, but they compete with the centre of attention for the same visual resources the player already needs for aiming.
+
+The skin offers a separate channel. A ring of vibration motors around the head or torso maps naturally to direction: a buzz on the right side of the head means ``something is to your right.'' Belt- and head-mounted tactile displays have been used for navigation and spatial awareness for two decades \cite{tsukada2004activebelt,vanerp2005waypoint,cassinelli2006hapticradar,kaul2017haptichead}. Most of that work focuses on perception studies with purpose-built stimuli. Less has been written about the engineering needed to connect such a display to a real-time interactive application reliably and safely: what the game should send, who decides which motor fires, and what happens when a process crashes while a motor is running.
+
+This paper describes \emph{Phantom Defense}, a complete hardware and software system built to answer those questions in a working prototype. The player stands at the centre of an arena, feels a cue for a drone that may be hidden or behind them, turns, and shoots it. Our contributions are:
+\begin{itemize}
+  \item a three-tier architecture (game, haptic bridge, firmware) with a versioned message contract, in which the game reports only geometry and all motor decisions live outside the game;
+  \item a threat-arbitration and motor-mapping pipeline with time-to-contact priority, 20\,\% hysteresis, distance-scaled strength and two output modes (nearest and interpolated) for direct comparison;
+  \item a layered safety design in which no single failure, including a crashed host process, can leave a motor running;
+  \item a software evaluation of latency, watchdog timing, rendering performance and correctness, plus an in-game trial mode for the perceptual study that follows.
+\end{itemize}
+
+% ===========================================================================
+\section{Related Work}
+
+\textit{Tactile displays for direction.} Tsukada and Yasumura's ActiveBelt placed eight vibrators around the waist for pedestrian navigation \cite{tsukada2004activebelt}, and van Erp \emph{et al.} showed that a vibrotactile belt supports waypoint navigation in demanding settings such as flight and boating \cite{vanerp2005waypoint}. Nagel \emph{et al.} wore a belt that always pointed north for weeks and reported changes in spatial perception \cite{nagel2005feelspace}. Jones and Sarter summarise design guidance for such displays, including spacing, frequency and the limits of localisation on the trunk \cite{jones2008tactile}.
+
+\textit{Head-mounted arrays.} Cassinelli \emph{et al.}'s Haptic Radar used proximity sensors and vibrators on a headband to warn of nearby obstacles \cite{cassinelli2006hapticradar}. HapticHead extended this to a spherical grid of 24 actuators for guidance in VR and AR \cite{kaul2017haptichead}, and de~Jesus~Oliveira \emph{et al.} studied how vibrotactile head-mounted displays convey elevation and direction in 3D space \cite{oliveira2017head}. Our headband is simpler (six actuators, azimuth only) because the target application only needs horizontal direction.
+
+\textit{Phantom sensations and interpolation.} Two nearby actuators driven at different intensities can be felt as a single point between them \cite{alles1970phantom}. Tactile Brush used this to draw strokes on a sparse grid \cite{israr2011tactilebrush}. We use the same idea to blend two adjacent motors, but we treat perceived intermediate positions as a hypothesis to be measured rather than a property of the output.
+
+\textit{Haptics in accessible games.} Blind Hero replaced the visual cues of a rhythm game with vibrations on a glove \cite{yuan2008blindhero}. Choi and Kuchenbecker review actuator technology, including the startup thresholds and slow onset of eccentric rotating mass (ERM) motors that affect calibration \cite{choi2013vibrotactile}.
+
+% ===========================================================================
+\section{System Architecture}
+
+Fig.~\ref{fig:arch} shows the system. It runs as three processes on two devices: the Godot game and the Python bridge on a Windows laptop, and the firmware on an ESP32 inside the headband.
+
+\begin{figure*}[!t]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[node distance=2.2mm and 4mm]
+  % --- Game ---
+  \node[blk, minimum width=27mm] (player) {Player rig\\(yaw root, pitch, ray)};
+  \node[blk, minimum width=27mm, below=of player] (drones) {Drone manager\\(spawn, move, reveal)};
+  \node[blk, minimum width=27mm, below=of drones] (bearing) {Bearing + TTC\\computation};
+  \node[blk, minimum width=27mm, below=of bearing] (client) {Haptics client\\(20\,Hz sender)};
+  \node[blk, minimum width=27mm, below=of client] (hud) {HUD + head widget};
+  \begin{scope}[on background layer]
+    \node[grp, fill=blue!4, fit=(player)(hud)] (game) {};
+  \end{scope}
+  \node[grplabel] at (game.north west) {Godot 4.7 game (GDScript)};
+
+  % --- Bridge ---
+  \node[blk, minimum width=27mm, right=20mm of player] (valid) {Parse + validate\\(schema v1)};
+  \node[blk, minimum width=27mm, below=of valid] (session) {Session, sequence,\\arming, watchdog};
+  \node[blk, minimum width=27mm, below=of session] (select) {Threat selection\\(TTC, hysteresis)};
+  \node[blk, minimum width=27mm, below=of select] (map) {Strength, mapping,\\calibration};
+  \node[blk, minimum width=27mm, below=of map] (backend) {Output backend\\simulator | fake | serial};
+  \begin{scope}[on background layer]
+    \node[grp, fill=orange!5, fit=(valid)(backend)] (bridge) {};
+  \end{scope}
+  \node[grplabel] at (bridge.north west) {Haptic bridge (Python 3.12)};
+
+  % --- Firmware ---
+  \node[blk, minimum width=25mm, right=20mm of valid] (parser) {Line parser\\HELLO / H / STOP};
+  \node[blk, minimum width=25mm, below=of parser] (checks) {Frame checks\\(seq, range, count)};
+  \node[blk, minimum width=25mm, below=of checks] (expiry) {Frame expiry +\\500\,ms timeout};
+  \node[blk, minimum width=25mm, below=of expiry] (pwm) {6\(\times\) PWM\\(\texttt{analogWrite})};
+  \begin{scope}[on background layer]
+    \node[grp, fill=green!5, fit=(parser)(pwm)] (fw) {};
+  \end{scope}
+  \node[grplabel] at (fw.north west) {ESP32 firmware};
+
+  % --- Hardware ---
+  \node[blk, minimum width=22mm, right=12mm of expiry] (drv) {Driver stage\\(6 transistors)};
+  \node[blk, minimum width=22mm, below=of drv] (motors) {6 ERM motors\\on headband};
+  \node[blk, minimum width=22mm, above=of drv] (psu) {Motor supply +\\cut-off switch};
+  \begin{scope}[on background layer]
+    \node[grp, fill=gray!6, fit=(psu)(motors)] (hw) {};
+  \end{scope}
+  \node[grplabel] at (hw.north west) {Wearable};
+
+  % --- internal flows ---
+  \draw[arr] (player) -- (drones);
+  \draw[arr] (drones) -- (bearing);
+  \draw[arr] (bearing) -- (client);
+  \draw[arr] (valid) -- (session);
+  \draw[arr] (session) -- (select);
+  \draw[arr] (select) -- (map);
+  \draw[arr] (map) -- (backend);
+  \draw[arr] (parser) -- (checks);
+  \draw[arr] (checks) -- (expiry);
+  \draw[arr] (expiry) -- (pwm);
+  \draw[arr] (psu) -- (drv);
+  \draw[arr] (drv) -- (motors);
+
+  % --- links between tiers ---
+  \draw[arr, blue!70!black, thick] (client.east) -- ++(10mm,0) |- node[lbl, pos=0.25, align=center] {UDP :9000\\snapshot\\20\,Hz} (valid.west);
+  \draw[arr, orange!80!black, thick] (backend.west) -- node[lbl, below, align=center] {UDP :9001\\telemetry} (hud.east);
+  \draw[arr, green!50!black, thick] (backend.east) -- ++(10mm,0) |- node[lbl, pos=0.25, align=center] {USB\\serial\\115\,200} (parser.west);
+  \draw[arr, thick] (pwm.east) -- ++(3mm,0) |- (drv.west);
+\end{tikzpicture}}
+\caption{System architecture. The game reports only target geometry; threat selection, motor mapping, calibration and device I/O live in the bridge, and the firmware enforces its own timeouts.}
+\label{fig:arch}
+\end{figure*}
+
+\subsection{Design principles}
+\textit{Separation of concerns.} The game knows nothing about motors. It sends the full list of live targets with their bearing, distance and time to contact, and draws the motor layout that the bridge reports back. Changing from six to eight motors, or recalibrating a channel, needs no game change. Keeping serial I/O in a separate process also means a USB fault cannot freeze rendering.
+
+\textit{Latest state, not events.} Each UDP datagram carries the complete current threat set, so a lost packet is corrected by the next one 50\,ms later. Sequence numbers and session IDs let the bridge discard duplicates, reordered packets and stale traffic from a previous run.
+
+\textit{Honest provenance.} Every snapshot carries \texttt{source: game\_state} and \texttt{reference\_frame: camera\_yaw}. The system reads positions the game already knows; it does not detect or localise sound. Telemetry distinguishes \emph{simulated output}, \emph{command acknowledged} and \emph{unavailable}, and an acknowledgement is never presented as proof that a motor vibrated.
+
+\subsection{Message contract}
+Table~\ref{tab:protocol} summarises the three messages. The snapshot also carries the game state, a \texttt{haptics\_enabled} flag, the chosen mapping mode, and a monotonically increasing \texttt{damage\_count} used for the damage pulse (Section~\ref{sec:pulse}). A counter is used instead of an event flag so that a dropped datagram cannot lose a hit. Inputs are bounded to 4096 bytes and 16 targets; a six-target snapshot is 725 bytes.
+
+\begin{table}[!t]
+\caption{Messages Between the Three Tiers}
+\label{tab:protocol}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}p{14mm}p{14mm}p{52mm}@{}}
+\toprule
+Message & Path & Key fields \\
+\midrule
+threat\_ snapshot & game\(\to\)bridge, UDP JSON & session\_id, seq, game\_state, haptics\_enabled, haptic\_mode, targets[id, bearing\_deg, distance\_m, time\_to\_contact\_s], damage\_count \\
+motor\_state & bridge\(\to\)game, UDP JSON & input\_seq, output\_backend, link\_state, selected\_target\_id, motor\_angles\_deg, motor\_levels, last\_ack\_seq, pulse\_active \\
+Serial frame & bridge\(\to\)ESP32, ASCII & \texttt{HELLO}, \texttt{STOP}, \texttt{H,seq,dur\_ms,v1..v6}; replies \texttt{READY,N}, \texttt{ACK,seq}, \texttt{ERR,seq,reason}, \texttt{STOPPED} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ===========================================================================
+\section{Hardware Design}
+
+\subsection{Headband and actuator layout}
+Six coin-type ERM vibration motors \TODO{motor model, rated voltage} are fixed to an elastic headband at 60\textdegree{} intervals, with M1 on the forehead and the numbering increasing clockwise when seen from above (Fig.~\ref{fig:layout}). Six positions were chosen over eight as a compromise between angular resolution and the two-point discrimination limits reported for the head and trunk \cite{jones2008tactile}; the software also supports an eight-motor profile at 45\textdegree{} spacing. Fig.~\ref{fig:photo} shows the assembled prototype.
+
+\begin{figure}[!t]
+\centering
+\begin{tikzpicture}[scale=0.95]
+  % head outline (top view)
+  \draw[fill=gray!8] (0,0) ellipse (1.05 and 1.25);
+  \draw[fill=gray!8] (-1.05,0.05) ellipse (0.12 and 0.25);
+  \draw[fill=gray!8] (1.05,0.05) ellipse (0.12 and 0.25);
+  \draw[fill=gray!30] (0,1.25) -- (-0.15,1.05) -- (0.15,1.05) -- cycle; % nose
+  % band
+  \draw[thick, gray!60] (0,0) circle (1.45);
+  % motors: bearing b clockwise from forward -> tikz angle 90-b
+  \foreach \mi/\mb in {1/0,2/60,3/120,4/180,5/240,6/300}{
+    \pgfmathsetmacro{\ang}{90-\mb}
+    \node[circle, draw, fill=white, minimum size=4.2mm, inner sep=0pt, font=\tiny] at (\ang:1.45) {M\mi};
+    \node[font=\tiny, gray] at (\ang:1.92) {\mb\textdegree};
+  }
+  % highlighted example: target at 90 deg, M2 and M3 equal
+  \foreach \mb in {60,120}{
+    \pgfmathsetmacro{\ang}{90-\mb}
+    \node[circle, draw=orange!80!black, very thick, minimum size=5.2mm, inner sep=0pt] at (\ang:1.45) {};
+  }
+  \draw[arr, red!70!black, thick] (0,0) -- (0:2.6) node[right, font=\scriptsize, align=left] {target\\\(\theta=90\)\textdegree};
+  \draw[arr, gray] (110:2.25) arc (110:70:2.25);
+  \node[font=\tiny, gray] at (90:2.42) {clockwise \(\theta\)};
+  \node[font=\tiny] at (0,-0.35) {top view};
+\end{tikzpicture}
+\caption{Actuator layout and bearing convention. Bearings are measured clockwise from the camera's forward direction. In interpolated mode a target at 90\textdegree{} drives M2 and M3 equally.}
+\label{fig:layout}
+\end{figure}
+
+\begin{figure}[!t]
+\centering
+% Replace this box with: \includegraphics[width=0.9\columnwidth]{headband_photo.jpg}
+\fbox{\parbox[c][32mm][c]{0.85\columnwidth}{\centering\small\TODO{insert photo of the assembled headband and ESP32 enclosure as figures/headband\_photo.jpg}}}
+\caption{Assembled headband prototype with the six motors, wiring harness and ESP32 controller.}
+\label{fig:photo}
+\end{figure}
+
+\subsection{Electronics}
+Fig.~\ref{fig:hwblock} shows the electrical design. An ESP32 development board \TODO{exact board} receives frames over its USB-to-UART bridge at 115\,200 baud and generates PWM on GPIO 25, 26, 27, 32, 33 and 14. The GPIO pins never drive a motor directly: each channel switches its motor through a transistor stage \TODO{transistor or driver IC part number} with a flyback diode, powered from a separate supply \TODO{supply voltage and source}. A physical switch on the motor supply cuts all vibration regardless of software state, because no command can be sent once the host process has crashed.
+
+\begin{figure}[!t]
+\centering
+\begin{tikzpicture}[node distance=3mm and 5mm]
+  \node[blk, minimum width=14mm, minimum height=9mm] (pc) {Laptop\\(bridge)};
+  \node[blk, minimum width=18mm, minimum height=14mm, right=7mm of pc] (esp) {ESP32\\dev board\\\tiny UART + 6 PWM};
+  \node[blk, minimum width=16mm, minimum height=14mm, right=7mm of esp] (drv) {6\(\times\) transistor\\+ flyback diode};
+  \node[blk, minimum width=12mm, minimum height=14mm, right=6mm of drv] (m) {M1--M6\\ERM};
+  \node[blk, minimum width=16mm, above=6mm of drv] (sw) {Cut-off switch};
+  \node[blk, minimum width=16mm, left=6mm of sw] (psu) {Motor supply};
+  \draw[arr] (pc) -- node[lbl, above] {USB} (esp);
+  \draw[arr] (esp) -- node[lbl, above] {GPIO} node[lbl, below] {PWM} (drv);
+  \draw[arr] (drv) -- (m);
+  \draw[arr] (psu) -- (sw);
+  \draw[arr] (sw) -- (drv);
+  \draw[arr, densely dashed] (pc.south) -- ++(0,-5mm) -| node[lbl, pos=0.25, below] {USB 5\,V logic power} (esp.south);
+  \draw[densely dotted] (drv.south) -- ++(0,-5mm) node[below, font=\tiny] {common ground};
+\end{tikzpicture}
+\caption{Electrical block diagram. Logic and motor power are separate, and the motor supply has a physical cut-off.}
+\label{fig:hwblock}
+\end{figure}
+
+\subsection{Firmware}
+The firmware (145 lines, Arduino core for ESP32) implements the serial protocol in Table~\ref{tab:protocol}. \texttt{HELLO} clears the outputs, resets the sequence counter and replies with the channel count, which the bridge checks against its profile before sending any frame; the bridge refuses to send an eight-motor frame to six-channel firmware. A frame \texttt{H,seq,dur,v1..v6} is accepted only if the session is open, the sequence number is newer than the last accepted one, every value is an integer in 0--255 and the duration is 1--500\,ms. All six channels are then written atomically and the device replies \texttt{ACK,seq}. Rejected frames return \texttt{ERR} with a reason and never extend output time. Independently of the host, the main loop turns all outputs off when the current frame expires or when no valid command has arrived for 500\,ms. The timer comparison uses unsigned subtraction, so it survives the 49-day \texttt{millis()} wrap-around.
+
+% ===========================================================================
+\section{Software Design}
+
+\subsection{Camera-relative bearing}
+The player never moves; the mouse rotates a yaw-only root node, and a child pivot carries the pitch (clamped to \(\pm60\)\textdegree). For a target at position \(\mathbf{p}_t\) and player at \(\mathbf{p}_0\), the horizontal offset \(\mathbf{d} = (\mathbf{p}_t - \mathbf{p}_0)\) with its vertical component set to zero gives distance \(D = \lVert \mathbf{d}\rVert\) and bearing
+\begin{equation}
+  \theta = \operatorname{atan2}\!\left(\hat{\mathbf{d}}\cdot\mathbf{r},\; \hat{\mathbf{d}}\cdot\mathbf{f}\right) \bmod 360^\circ ,
+  \label{eq:bearing}
+\end{equation}
+where \(\mathbf{f}\) and \(\mathbf{r}\) are the forward (\(-Z\)) and right (\(+X\)) axes of the yaw root. Using the yaw root rather than the camera makes the bearing independent of pitch. Targets with \(D < 1\) mm are omitted rather than assigned an arbitrary direction. For an approaching drone with speed \(v\) and contact radius \(r_c = 1\) m, the time to contact is \(T = \max(D - r_c, 0)/v\); stationary and orbiting drones report \(T = \text{null}\).
+
+\subsection{Threat selection}
+Several drones can be alive at once, but driving several directions at the same time would be hard to interpret, so the bridge selects one. Approaching targets outrank non-approaching ones; among approaching targets the smallest \(T\) wins, and otherwise the nearest target wins. To prevent the cue jumping between two similar threats, the current target is kept unless a challenger is at least 20\,\% more urgent, with an emergency override at \(T \le 1\) s (Algorithm~\ref{alg:select}).
+
+\begin{algorithm}[!t]
+\caption{Threat selection with hysteresis}
+\label{alg:select}
+\footnotesize
+\begin{algorithmic}[1]
+\Require target set \(S\), current target id \(c\)
+\State \(u(t) \gets T_t\) if \(t\) is approaching, else \(D_t\) \Comment{urgency}
+\If{\(c \notin S\)} \Return \Call{Best}{$S$} \EndIf
+\State \(k \gets\) \Call{Best}{$S \setminus \{c\}$}
+\If{\(k = \varnothing\)} \Return \(c\) \EndIf
+\If{\(k\) approaching \textbf{and} \(c\) not} \Return \(k\) \EndIf
+\If{\(c\) approaching \textbf{and} \(k\) not} \Return \(c\) \EndIf
+\If{\(T_k \le 1\,\text{s} < T_c\)} \Return \(k\) \Comment{emergency}\EndIf
+\If{\(u(k) \le 0.8\,u(c)\) \textbf{and} \(u(k) < u(c)\)} \Return \(k\) \EndIf
+\State \Return \(c\)
+\Statex \textsc{Best}(\(S\)): min \(T\) among approaching (ties: \(D\), id); else min \(D\)
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Strength, mapping and calibration}
+The cue grows stronger as the selected target approaches:
+\begin{equation}
+  s(D) = \operatorname{clamp}\!\left(s_{\min} + (s_{\max}-s_{\min})\frac{D_{\text{far}}-D}{D_{\text{far}}-D_{\text{near}}},\, s_{\min},\, s_{\max}\right)
+  \label{eq:strength}
+\end{equation}
+with \(s_{\min}=0.2\), \(s_{\max}=1\), \(D_{\text{near}}=0\) and \(D_{\text{far}}=10\) m (Fig.~\ref{fig:strength}). For \(N\) motors at angles \(\phi_0 < \dots < \phi_{N-1}\), the bridge finds the bracketing pair \((i, i{+}1 \bmod N)\) with gap \(\Delta_i\) and blend \(\beta = ((\theta-\phi_i) \bmod 360)/\Delta_i\). The two output modes are
+\begin{align}
+  \text{nearest:}\quad & L_{j} = s,\quad j = \begin{cases} i{+}1, & \beta \ge 0.5\\ i, & \beta < 0.5 \end{cases} \label{eq:nearest}\\
+  \text{interpolated:}\quad & L_i = s(1-\beta),\quad L_{i+1} = s\beta, \label{eq:interp}
+\end{align}
+with all other levels zero (Fig.~\ref{fig:mapping}). Using the actual gap \(\Delta_i\) rather than \(360/N\) keeps the mapping correct for uneven layouts. Calibration then maps each nonzero level into the channel's measured range \([\ell_k, h_k]\) (startup threshold to comfortable maximum) and scales the whole frame down if the total exceeds a budget \(L_{\text{tot}}\):
+\begin{equation}
+  c_k = \begin{cases} 0, & L_k = 0\\ \ell_k + (h_k-\ell_k)\min(L_k,1), & L_k > 0 \end{cases},\quad
+  c_k \leftarrow c_k \frac{L_{\text{tot}}}{\max(L_{\text{tot}}, \textstyle\sum_j c_j)} .
+  \label{eq:calib}
+\end{equation}
+Exact zero always stays off, so an ERM's startup offset never makes an idle motor hum. Levels are quantised to 0--255 and reordered by a configurable channel map before transmission.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{mapping.pdf}
+\caption{Motor levels for a six-motor band at full strength as the target bearing sweeps 360\textdegree. (a) Nearest mode switches motors at the midpoints (ties go clockwise). (b) Interpolated mode cross-fades between neighbours, including across the 300\textdegree{}\(\to\)0\textdegree{} wrap.}
+\label{fig:mapping}
+\end{figure}
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{strength.pdf}
+\caption{Cue strength as a function of target distance, from \eqref{eq:strength}.}
+\label{fig:strength}
+\end{figure}
+
+\subsection{Bridge processing loop and arming}
+The bridge runs a single-threaded loop: it drains every pending datagram without blocking, keeps only the newest valid snapshot, and every 50\,ms computes and sends one output frame and one telemetry message (Fig.~\ref{fig:flow}). Output is armed only after the bridge has seen an explicit transition from \emph{disabled} to \emph{enabled} (Fig.~\ref{fig:fsm}). Startup, a new game session, a malformed packet, 250\,ms without a valid snapshot, a serial reconnect, pause, game over, loss of window focus and the S key all disarm it, and resuming requires the user to press E again. Old session IDs are retired so delayed packets from a previous run cannot re-arm the output.
+
+\begin{figure}[!t]
+\centering
+\begin{tikzpicture}[node distance=3.2mm and 4mm]
+  \node[term] (rx) {UDP datagram};
+  \node[dec, below=of rx] (valid) {valid\\schema?};
+  \node[dec, below=of valid] (sess) {new\\session?};
+  \node[dec, below=of sess] (seq) {seq\\newer?};
+  \node[blk, below=of seq] (store) {store snapshot,\\stamp watchdog, arm check};
+  \node[dec, below=of store] (stale) {age \(>\)\\250 ms?};
+  \node[blk, below=of stale] (sel) {select target (Alg.~\ref{alg:select})};
+  \node[dec, below=of sel] (pulse) {damage\\pulse?};
+  \node[blk, below=of pulse] (mapn) {strength + map\\+ calibrate};
+  \node[blk, below=of mapn] (out) {write backend,\\send telemetry};
+
+  \node[blk, right=7mm of valid] (dis1) {disarm,\\clear output};
+  \node[blk, right=7mm of sess] (ret) {retire old id,\\disarm};
+  \node[term, right=7mm of seq] (drop) {drop};
+  \node[blk, right=7mm of stale] (dis2) {disarm,\\STOP};
+  \node[blk, right=7mm of pulse] (all) {all motors,\\fixed level};
+
+  \draw[arr] (rx) -- (valid);
+  \draw[arr] (valid) -- node[lbl, left] {yes} (sess);
+  \draw[arr] (sess) -- node[lbl, left] {no} (seq);
+  \draw[arr] (seq) -- node[lbl, left] {yes} (store);
+  \draw[arr] (store) -- node[lbl, left] {each 50 ms tick} (stale);
+  \draw[arr] (stale) -- node[lbl, left] {no} (sel);
+  \draw[arr] (sel) -- (pulse);
+  \draw[arr] (pulse) -- node[lbl, left] {no} (mapn);
+  \draw[arr] (mapn) -- (out);
+
+  \draw[arr] (valid) -- node[lbl, above] {no} (dis1);
+  \draw[arr] (sess) -- node[lbl, above] {yes} (ret);
+  \draw[arr] (ret.south) -- ++(0,-1.2mm) -| ([xshift=3mm]seq.north);
+  \draw[arr] (seq) -- node[lbl, above] {no} (drop);
+  \draw[arr] (stale) -- node[lbl, above] {yes} (dis2);
+  \draw[arr] (pulse) -- node[lbl, above] {yes} (all);
+  \draw[arr] (all.south) |- (out.east);
+  \draw[arr] (dis2.south) -- ++(0,-2.5mm) -| ([xshift=6mm]sel.north east) |- (sel.east);
+\end{tikzpicture}
+\caption{Bridge workflow. Input handling (top) runs whenever a datagram arrives; the output path (bottom) runs once per 50\,ms tick.}
+\label{fig:flow}
+\end{figure}
+
+\begin{figure}[!t]
+\centering
+\begin{tikzpicture}[node distance=6mm and 13mm, >={Stealth[length=1.6mm]}]
+  \node[state, fill=red!8] (dis) {DIS-\\ARMED};
+  \node[state, right=of dis] (ready) {SAW\\DISABLED};
+  \node[state, fill=green!10, below=9mm of ready] (arm) {ARMED};
+  \node[state, fill=orange!12, left=of arm] (pul) {PULSE};
+  \draw[->, semithick] (dis) -- node[lbl, above, align=center] {disabled or\\paused snapshot} (ready);
+  \draw[->, semithick] (ready) -- node[lbl, right, align=left] {enabled, playing,\\link ready} (arm);
+  \draw[->, semithick] (arm) to[bend left=18] node[lbl, below, align=center] {damage\_count\\increases} (pul);
+  \draw[->, semithick] (pul) to[bend left=18] node[lbl, above] {300 ms elapsed} (arm);
+  \node[font=\tiny, align=center, text=red!70!black, above=5mm of dis] (fault) {any fault,\\from any state};
+  \draw[->, semithick, red!70!black] (fault) -- (dis);
+\end{tikzpicture}
+\caption{Output arming state machine. ``Any fault'' is S, a new session, a protocol error, a stale input (250\,ms), a link reconnect, pause, focus loss or game over. Only ARMED and PULSE can produce nonzero output.}
+\label{fig:fsm}
+\end{figure}
+
+\subsection{Damage pulse}\label{sec:pulse}
+When a drone reaches the player, the bridge sees \texttt{damage\_count} increase and drives every motor at one fixed level for 300\,ms. The pulse carries no direction, pre-empts the direction cue, and obeys the same arming rules: it never queues while disarmed and any fault cancels it. Because the total budget in \eqref{eq:calib} still applies, six motors at level 1.0 with \(L_{\text{tot}}=2\) receive about 0.33 each.
+
+\subsection{Game and user interface}
+The game is built in Godot 4.7.2 with the Compatibility (OpenGL 3.3) renderer so that it runs on integrated graphics. It offers five scenarios: a hidden stationary target, an orbiting target, a hidden approaching target, a 60\,s survival round, and a logged direction-identification trial. In hidden mode a drone stays invisible, but tracked, until the player faces within 15\textdegree{} of it. A head-shaped widget (Fig.~\ref{fig:screens}) shows the commanded motor levels for an audience; it is forced off during the trial so the participant relies on touch alone. All sound effects are non-spatial generated tones so that audio cannot give away direction.
+
+\begin{figure*}[!t]
+\centering
+\subfloat[Orbiting target with the motor widget (bottom right); M1 and M2 are active.]{\includegraphics[width=0.49\textwidth]{screen_orbit_debug.png}\label{fig:screens:a}}\hfill
+\subfloat[Survival round: health pips, segmented timer and status chips.]{\includegraphics[width=0.49\textwidth]{screen_survival.png}\label{fig:screens:b}}
+\caption{Screenshots of the running game (1280\(\times\)720) with the bridge in simulator mode.}
+\label{fig:screens}
+\end{figure*}
+
+% ===========================================================================
+\section{Evaluation}
+
+\subsection{Setup}
+All measurements were taken on the development laptop (AMD Ryzen~5 7520U, integrated Radeon graphics, 16\,GB RAM, Windows~11), with Godot 4.7.2 and Python 3.12.7. The bridge was exercised in two modes: \emph{simulator}, which records levels in memory, and \emph{fake serial}, which runs the real serial adapter against an in-process model of the firmware that implements the same protocol and timeouts. The measurement and plotting scripts are part of the project repository.
+
+\subsection{Functional correctness}
+Both the game and the bridge check themselves against one shared fixture file of bearings and motor levels, covering the cardinal directions, camera rotation, pitch independence, zero distance, wrap-around between the last and first motor, the clockwise tie rule and the hysteresis thresholds. Table~\ref{tab:tests} lists the suites; all 172 unit and gameplay checks pass, and the two end-to-end smoke tests passed in the latest integration run. A rendered leak test compared a frame containing a hidden drone 25\textdegree{} off-centre at 3\,m with the same frame without it: the two were pixel-identical, while a revealed drone in the same position changed about 48\,000 pixels.
+
+\begin{table}[!t]
+\caption{Automated Test Suites (All Passing)}
+\label{tab:tests}
+\centering
+\footnotesize
+\begin{tabular}{@{}lrl@{}}
+\toprule
+Suite & Checks & Covers \\
+\midrule
+Bridge unit tests (Python) & 31 & fixtures, validation, watchdog, sessions,\\
+ & & serial path vs.\ fake device, damage pulse \\
+Direction checks (Godot) & 51 & shared fixtures, pitch independence \\
+Gameplay checks (Godot) & 90 & reveal, orbit, one-shot damage, pause,\\
+ & & trial CSV, menus, widget states \\
+End-to-end smoke tests & 2 & game + simulator; game + fake serial \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Processing cost and latency}
+Over 20\,000 six-target snapshots, parsing, validation, selection, mapping and calibration took a median of 40.7\,\textmu s (99th percentile 74\,\textmu s) per snapshot. The bridge is therefore idle almost all the time, and latency is set by its 20\,Hz output tick.
+
+To measure the loop end to end, a test client played the role of the game: it sent one-target snapshots every 50\,ms to a separate bridge process and timed how long it took for telemetry acknowledging that snapshot with a nonzero motor command to come back. Fig.~\ref{fig:latency} shows the distributions. With the simulator backend the median was 1.0\,ms and the maximum 48.0\,ms ($n=462$); the two clusters correspond to snapshots that arrived just before or just after a tick. Through the serial adapter and emulated device the median was 31.1\,ms and the maximum 43.1\,ms ($n=600$). In every case the delay stayed within one tick, well under the 100\,ms command-path target set at the start of the project. These numbers stop at the command stage; USB transfer, firmware handling and the ERM spin-up time (typically tens of milliseconds \cite{choi2013vibrotactile}) come on top and must be measured on the hardware.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{latency_cdf.pdf}
+\caption{Cumulative distribution of the time from a game snapshot being sent to the bridge reporting the corresponding motor command, over localhost UDP.}
+\label{fig:latency}
+\end{figure}
+
+\subsection{Watchdog}
+To simulate a game crash, the client armed the bridge, sent snapshots for 0.6\,s and then stopped. Across 25 trials per backend, telemetry reported the output cleared 280--301\,ms (simulator, median 294\,ms) and 278--313\,ms (fake serial, median 294\,ms) after the last snapshot. This matches the design: the 250\,ms freshness limit is checked on the next 50\,ms tick, plus scheduling jitter of a few milliseconds. On real hardware the firmware's own 500\,ms timeout and 150\,ms frame duration provide a second, independent bound.
+
+\subsection{Threat-selection stability}
+Fig.~\ref{fig:selection} shows a synthetic case in which two drones approach with nearly equal time to contact, one with a speed wobble, so the two curves cross repeatedly. Choosing the minimum time to contact on every tick switched the cue 10 times in 6\,s, each switch moving the vibration to the opposite side of the head. With the 20\,\% hysteresis rule the bridge switched twice, both near the end when one drone became clearly more urgent.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{selection.pdf}
+\caption{Effect of hysteresis on target selection when two threats have similar urgency. Top: time to contact. Bottom: selected target.}
+\label{fig:selection}
+\end{figure}
+
+\subsection{Rendering performance}
+In the survival scenario with six live drones at 1280\(\times\)720 and V-Sync off, the game rendered 167--189\,FPS with all drones revealed and on screen, 266\,FPS with them off screen and 349\,FPS with them hidden (Fig.~\ref{fig:fps}), comfortably above the 60\,FPS target on integrated graphics.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{fps.pdf}
+\caption{Measured frame rate with six live drones (two runs for the on-screen case).}
+\label{fig:fps}
+\end{figure}
+
+\subsection{Hardware bring-up status}
+The headband has been assembled. Table~\ref{tab:bench} lists the bench checks defined for it. \TODO{fill in the Result column from the bench session, or state which checks are still pending.}
+
+\begin{table}[!t]
+\caption{Hardware Bench Checks}
+\label{tab:bench}
+\centering
+\footnotesize
+\begin{tabular}{@{}p{50mm}l@{}}
+\toprule
+Check & Result \\
+\midrule
+\texttt{HELLO} returns \texttt{READY,6} & \TODO{} \\
+\texttt{H,1,150,0,120,0,0,0,0} runs M2 \(\approx\)150\,ms, \texttt{ACK,1} & \TODO{} \\
+\texttt{STOP} returns \texttt{STOPPED}, all motors off & \TODO{} \\
+Output stops after 500\,ms without commands & \TODO{} \\
+Each channel triggered alone matches its position & \TODO{} \\
+Per-channel startup threshold \(\ell_k\) / comfort cap \(h_k\) & \TODO{} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Planned perception study}
+The game already contains the trial needed to test whether wearers can use the cues. In scenario 5 the participant faces forward, an invisible target is placed at one of eight compass bearings (each used three times in random order), and the participant turns and clicks where they think it is. Nothing is ever revealed, the motor widget is forced off and audio is non-directional. Each response is logged to CSV with the true bearing, the response, the signed error, the haptic mode and the motor layout. Running the trial in nearest and interpolated modes with the same participants will show whether interpolation improves accuracy on this band or only adds ambiguity. A practice version with eight targets and visual feedback lets participants learn the mapping first.
+
+% ===========================================================================
+\section{Discussion and Limitations}
+
+The main limitation is that the haptic reference frame is the virtual camera, not the wearer's head. The participant faces a fixed monitor and turns with the mouse, so ``right'' on the band means ``right of the camera.'' This is consistent while the head stays still but would need an inertial sensor in the band for a head-mounted display. Second, interpolation is an output technique: the bridge computes a blend, but whether a wearer feels a point between two ERM motors, which have nonlinear and slow responses, can only be settled by the trial. Third, all timing results above end at the bridge; physical onset latency and firmware timing on the ESP32 have not yet been measured. Finally, the system reads target positions directly from the game. It demonstrates how a direction can be delivered through touch, not how a direction could be extracted from sound.
+
+On the engineering side, the separate bridge process cost a protocol and freshness checks, but it paid for itself: the whole serial path, including handshake, acknowledgements, rejection and timeouts, could be developed and tested against an emulated device before the hardware existed, and the eight-motor profile runs without any game change.
+
+% ===========================================================================
+\section{Conclusion and Future Work}
+
+We built and evaluated a wearable 360\textdegree{} vibrotactile headband system that turns the positions of in-game threats into directional cues. A clear split between game, bridge and firmware kept hardware details out of the game, made every layer testable on its own, and allowed three independent safety mechanisms. In software, the pipeline stays within one 50\,ms tick from game update to motor command, clears output within about 300\,ms of a crash, and uses hysteresis to keep the cue stable when threats compete.
+
+Next we will complete the hardware bench checks, calibrate each channel with wearers, measure physical onset latency, and run the direction-identification study comparing nearest and interpolated modes. Later work includes head tracking with an IMU, a wireless link once the wired path is validated, and an eight-motor version of the firmware.
+
+% ===========================================================================
+\section*{Acknowledgment}
+\TODO{Thank your guide, department and anyone who helped with the hardware.}
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}
