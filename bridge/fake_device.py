@@ -53,6 +53,16 @@ class FakeDevice:
         self.is_open = False
 
     # --- firmware model ----------------------------------------------------------
+    def reset(self) -> None:
+        """Model an ESP32 reset (e.g. a brownout): the port stays open, but the
+        session, sequence and outputs are lost, and the ROM prints boot text."""
+        self.session_open = False
+        self.last_seq = -1
+        self.pwm = [0] * self.channels
+        self._frame_expires = 0.0
+        self._rx.clear()
+        self._tx.extend(b"Brownout detector was triggered\r\n\r\nets Jul 29 2019 12:21:46\r\n")
+
     def outputs(self) -> list[int]:
         """PWM currently applied, after local expiry and comm timeout."""
         now = self._clock()
