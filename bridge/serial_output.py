@@ -2,6 +2,12 @@
 
 Link states reported in telemetry: disconnected, ready, stale, error.
 An ACK means the firmware accepted a frame, not that a motor vibrated.
+
+The firmware never speaks unprompted, so an ESP32 reset (for example a
+brownout during the all-motor damage buzz on USB power) shows up as
+ERR,<seq>,no_hello or as missing ACKs. Either way this adapter sends HELLO
+again on the open port; the new READY bumps link_generation, so the bridge
+stays disarmed until haptics are disabled and re-enabled (S, then E).
 """
 
 from __future__ import annotations
@@ -12,6 +18,8 @@ from typing import Callable, Optional
 log = logging.getLogger("bridge.serial")
 
 HELLO_RESEND_S = 0.5
+# How long the link may stay stale (no ACKs) before the handshake is retried.
+STALE_REHELLO_S = 1.0
 
 
 def open_pyserial(port: str, baud: int):
@@ -56,6 +64,7 @@ class SerialOutput:
         self._next_retry = 0.0
         self._hello_started = 0.0
         self._hello_last = 0.0
+        self._stale_since = 0.0
         self._seq = 0
         self._pending: Optional[tuple[int, float]] = None
         self.last_ack_seq: Optional[int] = None
@@ -88,8 +97,11 @@ class SerialOutput:
                 self._send(now, "HELLO")
         elif self._state == "ready" and self._pending and now - self._pending[1] > self.ack_timeout_s:
             self._state = "stale"
+            self._stale_since = now
             self.last_error = f"no ACK for frame {self._pending[0]} within {self.ack_timeout_s * 1000:.0f} ms"
             log.warning(self.last_error)
+        elif self._state == "stale" and now - self._stale_since > STALE_REHELLO_S:
+            self._rehandshake(now, "link stale; retrying HELLO (ESP32 reset or hung?)")
 
     def write_levels(self, levels: list[float], now: float) -> Optional[list[float]]:
         """Send one complete frame in logical order; returns the quantized
@@ -138,6 +150,15 @@ class SerialOutput:
         self._hello_started = now
         self._send(now, "HELLO")
 
+    def _rehandshake(self, now: float, message: str) -> None:
+        """Start a new session on the already-open port."""
+        log.warning(message)
+        self.last_error = message
+        self._pending = None
+        self._state = "connecting"
+        self._hello_started = now
+        self._send(now, "HELLO")
+
     def _send(self, now: float, line: str) -> bool:
         try:
             self._port.write(line.encode("ascii") + b"\n")
@@ -179,10 +200,15 @@ class SerialOutput:
             if self._state == "stale":
                 self._state = "ready"
                 self.link_generation += 1
+        elif parts[0] == "ERR" and len(parts) == 3 and parts[2] == "no_hello":
+            if self._state != "connecting":
+                self._rehandshake(now, "firmware has no session (ESP32 reset?); sending HELLO again")
         elif parts[0] == "ERR":
             self.last_error = f"firmware rejected: {line}"
             log.warning(self.last_error)
-        # STOPPED and unrecognised lines (boot messages) are ignored.
+        elif "brownout" in line.lower():
+            log.warning("ESP32 boot message: %s (USB power too weak? lower damage_pulse.level)", line)
+        # STOPPED and other unrecognised lines (boot messages) are ignored.
 
     def _fail(self, now: float, message: str, state: str) -> None:
         if message != self.last_error:

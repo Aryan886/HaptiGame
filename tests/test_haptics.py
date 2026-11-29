@@ -398,6 +398,56 @@ class SerialPathTests(unittest.TestCase):
         self.assertEqual(t["link_state"], "stale")
         self.assertFalse(any(t["motor_levels"]))
 
+    def test_esp32_reset_rehandshakes_and_stays_disarmed(self):
+        b, out = self.serial_bridge()
+        b.tick(self.clock.t)
+        arm(b, self.clock.t)
+        b.tick(self.clock.t)
+        dev = self.devices[-1]
+        hellos = dev.log.count("HELLO")
+        dev.reset()  # brownout: port stays open, session lost
+        seq = 2
+        for _ in range(10):
+            self.clock.t += 0.05
+            seq += 1
+            b.handle_datagram(snapshot(seq, [DRONE_90]), self.clock.t)
+            t = b.tick(self.clock.t)
+        self.assertEqual(len(self.devices), 1, "recovers on the open port")
+        self.assertGreater(dev.log.count("HELLO"), hellos)
+        self.assertTrue(dev.session_open)
+        self.assertEqual(t["link_state"], "ready")
+        self.assertFalse(any(t["motor_levels"]), "reset must not resume output without disable/enable")
+        self.assertEqual(dev.outputs(), [0] * 6)
+        arm(b, self.clock.t, start_seq=seq + 1)
+        self.assertTrue(any(b.tick(self.clock.t)["motor_levels"]))
+        self.assertTrue(any(dev.outputs()))
+
+    def test_stale_link_retries_handshake(self):
+        b, out = self.serial_bridge()
+        b.tick(self.clock.t)
+        arm(b, self.clock.t)
+        b.tick(self.clock.t)
+        dev = self.devices[-1]
+        reply = dev._reply
+        dev._reply = lambda text: None  # firmware stops answering
+        seq = 2
+        for _ in range(12):
+            self.clock.t += 0.05
+            seq += 1
+            b.handle_datagram(snapshot(seq, [DRONE_90]), self.clock.t)
+            b.tick(self.clock.t)
+        self.assertEqual(out.link_state, "stale")
+        dev._reply = reply  # firmware answers again
+        hellos = dev.log.count("HELLO")
+        for _ in range(30):
+            self.clock.t += 0.05
+            seq += 1
+            b.handle_datagram(snapshot(seq, [DRONE_90]), self.clock.t)
+            t = b.tick(self.clock.t)
+        self.assertGreater(dev.log.count("HELLO"), hellos)
+        self.assertEqual(t["link_state"], "ready")
+        self.assertFalse(any(t["motor_levels"]))
+
     def test_damage_pulse_sends_all_channel_frames(self):
         b, _ = self.serial_bridge(channel_map=[5, 4, 3, 2, 1, 0])
         b.tick(self.clock.t)

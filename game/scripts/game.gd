@@ -84,7 +84,7 @@ var guided := false
 ## The practice trial: scenario 5 with 8 targets, widget shown and feedback.
 var practice := false
 var haptics_latch := false
-var haptic_mode := "interpolated"
+var haptic_mode := "nearest"  # safer on hardware: one motor at a time; M toggles blend
 var hidden_mode := true
 var health := 3
 var score := 0

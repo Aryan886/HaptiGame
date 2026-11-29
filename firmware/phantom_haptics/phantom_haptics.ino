@@ -1,27 +1,57 @@
-// Phantom Defense reference firmware for ESP32 (Arduino core 2.x or 3.x).
-// UNVERIFIED: written before any hardware existed. Bench-test every behavior
-// below before wearing the device. Motors must be driven through transistors
-// or a motor driver, never directly from GPIO pins.
+// Phantom Defense firmware for the ESP32 haptic headband.
+// Board: classic ESP32 30-pin DevKit, Arduino board "ESP32 Dev Module",
+// Arduino-ESP32 core 3.x (built for 3.3.12). See the hardware log for wiring.
+//
+// Hardware (as built, 29 Nov 2026): six coin ERM motors on a 3 V rail from an
+// MP1584 buck fed by ESP32 VIN (laptop USB). Every channel is a low-side
+// switch that turns its motor ON when the GPIO is HIGH:
+//   M1, M2: HW-517 MOSFET board (TRIG input, built-in pull-down)
+//   M3-M6:  2N2222, GPIO -> 1 kOhm -> base, 10 kOhm base -> GND
+// Never connect a motor or a transistor base directly to a GPIO.
 //
 // Protocol (newline-terminated ASCII, 115200 baud), mirrored by bridge/fake_device.py:
-//   host -> device: HELLO | STOP | H,<seq>,<duration_ms>,<v1>,...,<vN>
+//   host -> device: HELLO | STOP | H,<seq>,<duration_ms 1-500>,<v1>,...,<vN 0-255>
 //   device -> host: READY,<N> | ACK,<seq> | ERR,<seq or ->,<reason> | STOPPED
-// Safety: outputs start off; a frame expires after duration_ms; all outputs
-// clear when no valid command arrives for COMM_TIMEOUT_MS; invalid or
-// duplicate commands never extend output time.
+// The device never sends anything unprompted. After a reset (e.g. a brownout)
+// it has no session, so frames get ERR,<seq>,no_hello until the host sends
+// HELLO again; the bridge does that automatically.
+// Safety: outputs are low at boot and stay off until HELLO; a frame expires
+// after duration_ms; all outputs clear when no valid command arrives for
+// COMM_TIMEOUT_MS; STOP clears them at once; invalid or duplicate commands
+// never extend output time.
 
 #include <Arduino.h>
 
-// Logical channel order is set by bridge/config.json channel_map; this table
-// only says which GPIO drives physical channel M1..MN.
-static const uint8_t MOTOR_PINS[] = {25, 26, 27, 32, 33, 14};
+// analogWrite() on every pin and its 3.x behaviour require core 3.x.
+#if !defined(ESP_ARDUINO_VERSION_MAJOR) || ESP_ARDUINO_VERSION_MAJOR < 3
+#error "phantom_haptics needs the Arduino-ESP32 core 3.x (built for 3.3.12). Update it in Boards Manager."
+#endif
+
+// Which GPIO drives physical channel M1..M6. Logical order (which motor gets
+// which direction) is set by bridge/config.json channel_map, not here.
+// Outputs are active-high: the frame value is written as PWM duty directly.
+#if CONFIG_IDF_TARGET_ESP32S3
+// Not used on the built headband; kept for an ESP32-S3 board.
+static const uint8_t MOTOR_PINS[] = {4, 5, 6, 7, 15, 16};
+#elif CONFIG_IDF_TARGET_ESP32
+// M1 HW-517 #1, M2 HW-517 #2, M3-M6 2N2222 #1-#4. GPIO 23 replaces 14 for M6
+// (GPIO 14 outputs a PWM signal during boot).
+static const uint8_t MOTOR_PINS[] = {25, 26, 27, 32, 33, 23};
+#else
+#error "Unsupported board: select ESP32 Dev Module (classic ESP32)."
+#endif
 static const int CHANNELS = sizeof(MOTOR_PINS) / sizeof(MOTOR_PINS[0]);
+
+// PWM: the core's analogWrite() defaults (LEDC, 8-bit duty, about 1 kHz) are
+// used unchanged. Both switch types handle that frequency. Coin motors may hum
+// audibly at 1 kHz; that is expected.
 
 static const uint32_t COMM_TIMEOUT_MS = 500;
 static const uint32_t MAX_DURATION_MS = 500;
-static const size_t LINE_MAX = 128;
+// Not LINE_MAX: newlib's <limits.h> defines LINE_MAX as a macro on core 3.x.
+static const size_t LINE_BUF_MAX = 128;
 
-static char line_buf[LINE_MAX];
+static char line_buf[LINE_BUF_MAX];
 static size_t line_len = 0;
 static bool line_overflow = false;
 
@@ -110,6 +140,8 @@ static void handle_line(char* line) {
 }
 
 void setup() {
+  // Drive every switch input low before anything else. The HW-517 built-in
+  // pull-down and the 10 kOhm base pull-downs hold the motors off until here.
   for (int i = 0; i < CHANNELS; i++) {
     pinMode(MOTOR_PINS[i], OUTPUT);
     digitalWrite(MOTOR_PINS[i], LOW);
@@ -128,7 +160,7 @@ void loop() {
       else if (line_len > 0) handle_line(line_buf);
       line_len = 0;
       line_overflow = false;
-    } else if (line_len < LINE_MAX - 1) {
+    } else if (line_len < LINE_BUF_MAX - 1) {
       line_buf[line_len++] = c;
     } else {
       line_overflow = true;

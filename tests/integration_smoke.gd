@@ -41,7 +41,13 @@ func _run() -> void:
 	_check("drone selected", t.get("selected_target_id") == "drone_001", t)
 	_check("bearing 135", _close(t.get("bearing_deg"), 135.0), t.get("bearing_deg"))
 	# 6 m -> strength 0.52; 135 deg between motors 2 (120) and 3 (180), blend 0.25.
-	_check_levels("rear-right levels", [0, 0, 0.39, 0.13, 0, 0])
+	# Nearest is the default: only motor 2 runs.
+	_check("default mode nearest", game.haptic_mode == "nearest", game.haptic_mode)
+	_check_levels("rear-right levels (nearest)", [0, 0, 0.52, 0, 0, 0])
+	game.haptic_mode = "interpolated"
+	await _wait(0.3)
+	_check_levels("rear-right levels (blend)", [0, 0, 0.39, 0.13, 0, 0])
+	game.haptic_mode = "nearest"
 
 	game.player.rotate_y(-deg_to_rad(135.0))
 	await _wait(0.3)

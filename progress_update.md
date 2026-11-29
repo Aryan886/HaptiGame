@@ -1,7 +1,7 @@
 # Phantom Defense: progress update
 
-**Date:** 1 November 2026
-**Status:** the software works end to end with simulated motor output. No haptics hardware exists yet. The UI polish pass (milestones M1–M4 of `build_ui.md`) is built and tested on branch `ui-polish`; packaging is next.
+**Date:** 1 November 2026 (hardware section updated 29 November 2026)
+**Status:** the software works end to end with simulated motor output. The six-motor headband is now built (29 November 2026); see *Hardware integration* below. The UI polish pass (milestones M1–M4 of `build_ui.md`) is built and tested on branch `ui-polish`; packaging is next.
 
 ## Summary
 
@@ -115,19 +115,27 @@ Built to `build_ui.md` in four milestones, each committed with all checks passin
 - [ ] Run a five-minute session plus three full demo cycles.
 - [ ] Record a backup video of the demo.
 
-## Later: hardware integration (once parts arrive)
+## Hardware integration (headband built 29 November 2026)
 
-1. Install the ESP32 board package and pyserial; compile and flash the firmware.
-2. Bench-test the serial protocol by hand: the handshake reply, acknowledgements, the stop command and the 500 ms timeout.
-3. Trigger each motor on its own, record its physical position and set the wiring map in `bridge/config.json`.
-4. With the wearer, set each motor's minimum and comfortable maximum strength.
-5. Run the full demo with `run_demo.bat serial`. Then run the direction trial with the dashboard hidden and record the results, comparing nearest-motor and interpolated output.
+The as-built wiring is in the readme (*Hardware as built*): classic ESP32 DevKit on laptop USB, MP1584 3.08 V motor rail behind a slide switch, M1–M2 on HW-517 boards (GPIO 25, 26), M3–M6 on 2N2222 transistors (GPIO 27, 32, 33, 23).
+
+- [x] Build the controller board and headband.
+- [x] Install the ESP32 core (3.3.12) and pyserial; compile and flash the firmware.
+- [x] Bench-test the serial protocol: `READY,6`, `ACK`, `STOPPED` and `ERR,<n>,stale_seq` all correct.
+- [x] Drive one HW-517 channel (GPIO 25) from the firmware: strong at 255, weaker at 100, stops by itself.
+- [x] Update the firmware to the as-built pins (M6 on GPIO 23 instead of 14), with a core 3.x compile check, and the bridge to re-handshake after an ESP32 reset. Default output mode is now nearest-motor.
+- [ ] Flash the updated firmware and re-run the handshake check.
+- [ ] Single-motor test on every channel, including the four 2N2222 channels (at least 2.8 V across each motor; if 2.6 V or less, add a second 1 kΩ in parallel).
+- [ ] Damage buzz with all six motors on USB power, without an ESP32 reset.
+- [ ] Record the ESP32's COM port on the demo laptop.
+- [ ] Wearer check of motor positions (`channel_map`), then per-channel strength.
+- [ ] Run the full demo with `run_demo.bat serial --port COMx`, then the direction trial with the dashboard hidden, comparing nearest-motor and interpolated output.
 
 ## Risks and open questions
 
 | Item | Impact | Mitigation |
 |---|---|---|
-| Hardware arrival date unknown | The physical demo and perception results depend on it | The software path is complete and tested in simulation; integration should need only configuration and calibration |
-| Firmware never compiled | Possible build fixes once the toolchain is installed | Logic mirrors the tested software firmware model; compile as soon as the ESP32 board package is installed |
+| ESP32 resets under the all-motor buzz on USB power | Headband goes silent mid-demo | `total_max` caps the buzz at about 0.33 per motor; the bridge re-handshakes by itself and the operator presses S, then E; lower `damage_pulse.level` or use a USB 3 port if it recurs |
+| Updated firmware not yet flashed | The bench-tested build used a patched copy that was not kept | The repo copy now carries the same patches (GPIO 23, `LINE_BUF_MAX`, core 3.x check); flash it and repeat the handshake and single-motor checks before the demo |
 | UI effects could reveal drone direction | Would invalidate haptics-only trials | All new effects stay hidden while a drone is hidden and during the trial; checked with a rendered pixel comparison and the leak checklist in `build_ui.md` |
 | Damage buzz could blur the direction cue | The cue pauses for about 300 ms per hit | Agreed as a team; level and duration are in `bridge/config.json`, to be tuned with the wearer |

@@ -21,7 +21,7 @@ const OUTPUT_BACKENDS := ["simulator", "serial", "fake_serial"]
 var session_id := ""
 var game_state := "paused"
 var haptics_enabled := false
-var haptic_mode := "interpolated"
+var haptic_mode := "nearest"
 var targets: Array = []
 ## Health lost in this session. A counter, not an event flag, so a dropped
 ## datagram cannot lose a hit; the bridge buzzes all motors when it rises.
